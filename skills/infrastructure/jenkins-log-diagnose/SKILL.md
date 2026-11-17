@@ -120,6 +120,7 @@ python <skill目录>/scripts/fetch_jenkins_log.py --file build.log
 
 > Jenkins 日志空行较多时，可加 `--drop-blank` 跳过空行，提高每轮信息密度（仍受 1000 行硬上限约束）。
 > 加 `--filter` 可进一步做关键字过滤：仅输出特征命中行 ±2 行上下文与尾部 5 行（实测 142 行日志 → ~40 行），压缩 LLM 输入；流水线模式必须开启。
+> 加 `--triage` 为纯正则分诊模式：本地按特征规则表判定 business/infra/unclear，只输出单行判定+证据，不输出日志窗口（LLM 判定的零 token 替身，流水线第 0 步）。
 
 ---
 
@@ -252,15 +253,31 @@ Keep/Holmes 告警流水线以 headless 方式调用本 skill（输入 = 告警�
 - 构建页面 URL（如 `https://ci.openeuler.openatom.cn/job/multiarch/job/openeuler/job/custom/job/scanoss-job/1292/`），来自告警 `labels.build_url`
 - 凭据：环境变量 `JENKINS_USER` / `JENKINS_TOKEN`（不落盘、不回显）
 
-**调用流程**（单命令，输出即 LLM 输入；**不做历史交叉验证，直接分析当前构建日志**）：
+**调用流程**（两段式：先正则分诊，零 LLM；分诊不定再进 LLM 读窗）：
 
 ```bash
+# 第 0 步（必做）：本地正则分诊——按特征规则表扫尾部 200 行，只输出一行判定，token 零消耗
+python <skill目录>/scripts/fetch_jenkins_log.py --url "<build_url>" --triage
+# 输出：TRIAGE: business::…/ infra::…/ unclear::…（含特征命中行号与证据）
+#  - TRIAGE: business::… → 直接产出报告（定性=业务侧，引用 TRIAGE 证据行），跳过读窗，结束
+#  - TRIAGE: infra::… 或 unclear::… → 进入第 1 步读窗做完整 RCA
+
+# 第 1 步（仅 infra/unclear）：读窗分析
 python <skill目录>/scripts/fetch_jenkins_log.py --url "<build_url>" --round 1 --filter
 # 输出头部自动携带本次构建元数据（结果/节点/耗时）；仅第 1 轮 UNCERTAIN 时追加 --round 2 --filter
 ```
 
+**分诊规则**（`--triage` 内置，对应 Step 2 特征表；正则零 LLM 判定）：
+- 业务/代码 组命中且无基础设施组命中 → `business`（编译/测试/异常特征明确）
+- 任一基础设施组（平台/Agent、资源/存储、网络/依赖服务）命中且无业务组命中 → `infra`
+- 两组同时命中（信号矛盾）→ `unclear`（需 LLM 复核）
+- 均未命中但日志无 `Finished:` 收尾（静默截断）→ `infra`（Agent 掉线/平台强杀信号）
+- 均未命中且秒级失败（<10s，业务代码大概率未执行）→ `unclear`（附快速失败提示，基础设施倾向）
+- 其余未命中 → `unclear`（扩窗定性）
+
 **流水线 token 纪律（比交互模式更严）**：
-- 输入到 LLM 的日志内容 **≤200 行**：默认只执行第 1 轮 + `--filter`（实测通常 ~40-80 行）
+- 第 0 步 `--triage` 判 `business` 的告警**不再读日志**——这是流水线省 token 的主通道（业务侧失败 SRE 只需登记，无需完整 RCA）
+- 进 LLM 的日志内容 **≤200 行**：默认只执行第 1 轮 + `--filter`（实测通常 ~40-80 行）
 - 仅当第 1 轮 `UNCERTAIN` 时，允许追加 1 轮（`--round 2 --filter`，累计 ≤400 行）；**禁止**在流水线模式用满 5 轮 / 读取全量日志
 - 报告必须包含：**定性（基础设施/业务/配置/不确定）+ 子类 + 根因 + 关键标识 + 责任方 + 处理建议**，末行 `CLASSIFICATION: XXX`（见 Step 5 契约）
 

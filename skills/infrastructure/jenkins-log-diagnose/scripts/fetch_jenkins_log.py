@@ -32,8 +32,9 @@ fetch_jenkins_log.py — Jenkins 构建日志窗口式读取工具（token 保�
 选项：
   --round N     第几轮读取（默认 1）。第 k 轮输出尾部第 (k-1)*W+1 ~ k*W 行（W=--window）
   --window W    每轮行数（默认 200）
-  --max M       累计读取硬上限（默认 1000，不可超过 1000）
+  --max M       累计读取硬上限（默认 1000 行，防 token 爆炸）
   --info        只输出构建元数据 + 最近构建历史（交叉验证用），不读日志
+  --triage      正则分诊：本地跑特征规则表，只输出单行 TRIAGE: <class>::<证据>，零 LLM
   --drop-blank  取窗口前跳过空行（Jenkins 日志空行多时可提高每轮信息密度）
   --filter      关键字过滤：仅输出特征命中行±2行上下文与尾部5行（压缩 LLM 输入）
   --no-scan     关闭头部特征扫描（默认输出窗口内命中的错误特征，帮助快速定性）
@@ -66,7 +67,7 @@ HARD_CAP = 1000
 SCAN_LIMIT = 5
 UA = "jenkins-log-diagnose/1.0"
 
-# 错误特征分组：仅用于输出头部的快速定性提示（非全量分析依据）
+# 错误特征分组：本地正则分诊（--triage）与特征扫描的规则表（零 LLM 定性依据）
 SIGNATURE_GROUPS = [
     (
         "平台/Agent",
@@ -102,8 +103,11 @@ SIGNATURE_GROUPS = [
             r"could not resolve",
             r"name resolution",
             r"ssl (?:handshake|certificate)",
-            r"timed? ?out",
-            r"\b50[234]\b",
+            r"timed out",
+            r"timeout (?:exceeded|reached|occurred)",
+            # 502/503/504 必须带非 ":." 前缀与后缀——避免把 makefile 行号(build.make:502:)、
+            # 版本号、IP 段误判为 HTTP 状态码（实测 Gluten C++ 编译失败曾被误判为网络故障）
+            r"(?:^|[^:.\w])50[234](?![\d.])",
             r"fatal: unable to access",
             r"could not (?:connect|fetch|transfer)",
             r"(?:unreachable|ECONNREFUSED|EHOSTUNREACH)",
@@ -121,6 +125,16 @@ SIGNATURE_GROUPS = [
             r"NullPointerException",
             r"(?:IndexOutOfBounds|Type|Value|Key)Error",
             r"tests? run.*?failures?: [1-9]",
+            # cargo 单测汇总行（如 "test result: FAILED. 255 passed; 1 failed"）
+            r"test result: FAILED",
+            # gcc/clang 诊断三段式 file:line:col: 且行内含 error（排除 warning/note 行）
+            r"\.(?:c|cc|cpp|cxx|h|hpp):\d+:\d+:.*error",
+            # rustc 错误（带错误码更稳，避免 Jenkins "ERROR: script returned..." 误命中）
+            r"error\[E\d+\]:",
+            r"error: could not compile",
+            # make 编译 C/C++ 目标失败（如 "...spark_columnar_plugin.dir/build.make:502: ... .cpp.o] Error"）
+            r"make\[\d+\]: \*\*\*.*\.(?:cpp|cxx|cc|c)\.o\b",
+            r"ninja: build stopped",
             r"<<< (?:FAILURE|ERROR)!",
             r"task :.*?failed",
         ],
@@ -407,6 +421,52 @@ def scan_window(window_items):
     return result
 
 
+INFRA_GROUPS = ("平台/Agent", "资源/存储", "网络/依赖服务")
+
+
+def run_triage(meta, scan_result, finished):
+    """本地正则分诊（零 LLM）：按 SIGNATURE_GROUPS 规则表对尾部窗口给出机器可读判定。
+
+    规则（对应 SKILL.md Step 2 尾部快速分诊表）：
+      - 业务/代码 组命中且无基础设施组命中      → business
+      - 任一基础设施组命中且无业务组命中        → infra
+      - 两组同时命中（信号矛盾）                → unclear
+      - 均未命中但日志无 Finished 收尾（静默截断）→ infra（Agent 掉线/平台强杀信号）
+      - 均未命中且秒级失败（<10s，业务代码大概率未执行）→ unclear（附快速失败提示）
+      - 其余均未命中                            → unclear（需扩窗/读日志）
+    输出单行 "TRIAGE: <class>::<证据>"，class ∈ business/infra/unclear。
+    """
+    biz_hits, infra_hits = [], []
+    for name, hits in scan_result or []:
+        if not hits:
+            continue
+        if name == "业务/代码":
+            biz_hits.extend((name, ln, text) for ln, text in hits)
+        elif name in INFRA_GROUPS:
+            infra_hits.extend((name, ln, text) for ln, text in hits)
+
+    def _ev(hits, n=3):
+        return "; ".join(f"[{g}]L{ln}:{t[:80]}" for g, ln, t in hits[:n])
+
+    if biz_hits and not infra_hits:
+        return f"business::业务/代码特征命中（{_ev(biz_hits)}）"
+    if infra_hits and not biz_hits:
+        return f"infra::{_ev(infra_hits)}"
+    if biz_hits and infra_hits:
+        return (f"unclear::业务与基础设施特征同时命中（业务:{_ev(biz_hits, 2)} | "
+                f"基础设施:{_ev(infra_hits, 2)}），需复核")
+
+    if finished is None:
+        return "infra::日志无 Finished 收尾（静默截断——Agent 掉线/平台强杀信号）"
+    dur = (meta or {}).get("durationMs")
+    if dur is None:
+        dur = (meta or {}).get("duration")
+    if isinstance(dur, (int, float)) and dur < 10000:
+        return (f"unclear::尾部窗口未命中已知特征，但耗时 {int(dur)}ms 属秒级失败"
+                "（失败在启动/环境准备阶段，业务代码大概率未执行——基础设施倾向，需读日志确认）")
+    return "unclear::尾部窗口未命中已知特征（需扩大窗口或读日志定性）"
+
+
 def filter_window(window_items):
     """关键字过滤：仅保留特征命中行 ±2 行上下文 + 尾部 5 行，压缩 LLM 输入（token 保护）
 
@@ -559,6 +619,9 @@ def main():
                         help="关闭头部特征扫描")
     parser.add_argument("--filter", action="store_true",
                         help="关键字过滤：仅输出特征命中行±2行上下文与尾部5行（压缩 LLM 输入）")
+    parser.add_argument("--triage", action="store_true",
+                        help="正则分诊模式：本地跑特征规则表，只输出单行 TRIAGE: <business|infra|unclear>::<证据>"
+                             "（零 LLM、不输出日志窗口，告警流水线 classify 转发用）")
     args = parser.parse_args()
 
     # ── 参数校验 ─────────────────────────────────────────────
@@ -632,6 +695,16 @@ def main():
         window_items, filtered_count = filter_window(window_items)
     scan_result = None if args.no_scan else scan_window(window_items)
     finished = find_finished(lines)
+
+    # ── --triage 模式：本地正则分诊，只输出判定行（token 零消耗）────
+    if args.triage:
+        verdict = run_triage(meta, scan_result, finished)
+        m = meta or {}
+        print(f"TRIAGE: {verdict}")
+        print(f"BUILD: {m.get('jobPath') or '?'} #{m.get('buildNumber') or '?'} "
+              f"result={m.get('result') or '?'} durationMs={m.get('durationMs') or m.get('duration') or '?'}")
+        return
+
     print_report(source_desc, lines, window_items, total, args.round_no, window,
                  args.max_lines, max_rounds, meta, scan_result, finished, filtered_count)
 
